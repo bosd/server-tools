@@ -13,6 +13,7 @@ from odoo.tests import TransactionCase
 from ..exceptions import BaseExceptionError
 from .common import (
     mock_base_exception_method_env,
+    mock_records_unknown_to_other_env,
     patch_base_exception_method_env,
     swallow_base_exception_error,
 )
@@ -251,3 +252,27 @@ class TestBaseException(TransactionCase):
         )
         with self.assertRaises(BaseExceptionError):
             po.detect_exceptions()
+
+    @patch_base_exception_method_env
+    def test_main_record_created_in_ongoing_transaction(self):
+        """Detection on a record the second cursor does not know yet.
+
+        The record is created by the operation being checked, so it exists
+        only in the ongoing transaction: writing its exceptions through the
+        second cursor used to raise MissingError. The exceptions are stored
+        with the current cursor instead, and a non-blocking rule does not
+        roll the operation back (it would drop the record itself).
+        """
+        with mock_records_unknown_to_other_env(self.po):
+            self.assertEqual(self.po.detect_exceptions(), self.exception_rule.ids)
+        self.assertEqual(self.po.exception_ids, self.exception_rule)
+
+    @patch_base_exception_method_env
+    def test_blocking_exception_in_ongoing_transaction(self):
+        """A blocking rule still rolls back such a record's operation."""
+        self.exception_rule.is_blocking = True
+        with (
+            mock_records_unknown_to_other_env(self.po),
+            self.assertRaises(BaseExceptionError),
+        ):
+            self.po.detect_exceptions()

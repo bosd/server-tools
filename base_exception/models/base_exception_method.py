@@ -114,6 +114,23 @@ class BaseExceptionMethod(models.AbstractModel):
                 if not test_mode
                 else self.env
             )
+            # The main records may have been created by the very operation
+            # that is being checked: a delivery order created while confirming
+            # a sale order, for instance. A second connection does not see
+            # them, so writing their exceptions or reading their
+            # ``exception_ids`` through ``new_cr`` raises MissingError. Keeping
+            # those exceptions in a separate transaction would be pointless
+            # anyway: rolling the ongoing one back drops the records
+            # themselves, and with them the record the exception dialog is
+            # meant to open on. Handle the detection in the current cursor
+            # instead (as the ``base_exception_no_rollback`` context does), and
+            # let only a *blocking* rule still roll back: a non-blocking
+            # exception has to flag the operation, not make it impossible.
+            in_ongoing_transaction = bool(
+                self._get_records_unknown_to(main_records, new_env)
+            )
+            if in_ongoing_transaction:
+                new_env = self.env
             for rule_id, records in rules_to_remove.items():
                 records.with_env(new_env).write(
                     {"exception_ids": [Command.unlink(rule_id)]}
@@ -135,7 +152,9 @@ class BaseExceptionMethod(models.AbstractModel):
             # main_records itself was already resolved above through the
             # current cursor, so only rebinding it to new_env is needed here.
             main_records_new_env = main_records.with_env(new_env)
-            if (
+            if in_ongoing_transaction:
+                raise_exception = main_records_new_env._has_blocking_exception()
+            elif (
                 rules_to_add
                 or main_records_new_env._must_raise_exception_after_detection()
             ):
@@ -165,15 +184,27 @@ class BaseExceptionMethod(models.AbstractModel):
             "target_model": self._name,
         }
 
+    def _get_records_unknown_to(self, records, other_env):
+        """Subset of ``records`` the connection of ``other_env`` cannot see.
+
+        Records created in the ongoing, not yet committed transaction do not
+        exist yet for a second connection.
+        """
+        if other_env is self.env:
+            return records.browse()
+        known = set(records.with_env(other_env).exists()._ids)
+        return records.browse([rid for rid in records._ids if rid not in known])
+
+    def _has_blocking_exception(self):
+        main_records = self._get_main_records()
+        return any(rule.is_blocking for rule in main_records.exception_ids)
+
     def _must_raise_exception_after_detection(self):
         main_records = self._get_main_records()
         all_ignore_exception = all(
             main_records.filtered("exception_ids").mapped("ignore_exception")
         )
-        any_blocking_exception = any(
-            rule.is_blocking for rule in main_records.exception_ids
-        )
-        return not all_ignore_exception or any_blocking_exception
+        return not all_ignore_exception or main_records._has_blocking_exception()
 
     @api.model
     def _exception_rule_eval_context(self, rec):
